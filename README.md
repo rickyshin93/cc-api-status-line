@@ -22,7 +22,7 @@ Opus 4.8 (1M context) │ $ 4.0488 │ ███████░░░░░░�
 | effort | reasoning effort from stdin `effort.level` (live) or CC's `effortLevel` (config fallback); values `low`/`medium`/`high`/`xhigh`/`max`/`ultracode`/`auto` | green `low`/`medium` · yellow `high`/`xhigh` · red `max`/`ultracode` · gray `auto` |
 | cost | session cost in USD (`$ 0.0000`) | yellow |
 | ctx | context-window usage bar + % | green `<50%` · yellow `<80%` · red above |
-| cache | prompt-cache TTL countdown (`COLD` when expired) | green, red when expiring |
+| cache | prompt-cache TTL countdown (`COLD` when expired) — prefers live stdin `prompt_cache` (CC v2.1.251+), falls back to transcript | green, red when expiring |
 | git | current dir + `(branch)` — branch turns **yellow when dirty** | gray |
 | time | session duration + Claude Code version | gray |
 
@@ -39,8 +39,10 @@ bunx @rockshin/cc-api-status-line init
 ```
 
 Then start a new Claude Code session. `init` copies the script to
-`~/.claude/cc-api-status-line.mjs` and points `statusLine.command` at
-`node "~/.claude/cc-api-status-line.mjs"` in `~/.claude/settings.json`.
+`~/.claude/cc-api-status-line.mjs` and configures `statusLine` in
+`~/.claude/settings.json` (`command` + `refreshInterval: 5` so the cache
+countdown keeps ticking while idle; any custom `refreshInterval` you set later
+is preserved on re-init).
 
 On Windows this works whether Claude Code routes the status line through Git Bash
 or PowerShell — the command is just `node <script>`, and the path uses forward

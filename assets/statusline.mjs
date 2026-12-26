@@ -192,65 +192,160 @@ if (Number.isFinite(dur) && durRaw !== "" && durRaw != null) {
 // version (gray)
 let s_ver = version ? `${GRAY}v${version}${RST}` : "";
 
-// cache TTL (label/tag gray, value colored)
+// cache TTL (label/tag gray, value colored). Source priority:
+//   1. stdin `prompt_cache` — live main-conversation cache state, CC v2.1.251+
+//      sends `ttl`, `expires_at` (epoch seconds), `warm`, `caching_observed`
+//   2. transcript_path fallback (older CC / resumed session before first turn)
 let s_cache = "";
-if (transcript && existsSync(transcript)) {
-  const row = lastCacheRow(transcript);
-  if (row) {
-    const { remaining, tag } = row;
-    if (remaining <= 0) {
-      s_cache = `${GRAY}cache${RST} ${ESC}[31mCOLD${RST} ${GRAY}(${tag})${RST}`;
-    } else {
-      let ctxt;
-      if (remaining >= 3600)
-        ctxt = `${Math.floor(remaining / 3600)}h${pad2(Math.floor((remaining % 3600) / 60))}m`;
-      else if (remaining >= 60)
-        ctxt = `${Math.floor(remaining / 60)}m${pad2(remaining % 60)}s`;
-      else ctxt = `${remaining}s`;
-      const ccol = remaining < 60 ? 31 : 32;
-      s_cache = `${GRAY}cache${RST} ${ESC}[${ccol}m${ctxt}${RST} ${GRAY}(${tag})${RST}`;
-    }
+let cacheState = cacheFromStdin(input.prompt_cache);
+if (cacheState === undefined && transcript && existsSync(transcript)) {
+  cacheState = lastCacheRow(transcript);
+}
+if (cacheState) {
+  const { remaining, tag } = cacheState;
+  if (remaining <= 0) {
+    s_cache = `${GRAY}cache${RST} ${ESC}[31mCOLD${RST} ${GRAY}(${tag})${RST}`;
+  } else {
+    let ctxt;
+    if (remaining >= 3600)
+      ctxt = `${Math.floor(remaining / 3600)}h${pad2(Math.floor((remaining % 3600) / 60))}m`;
+    else if (remaining >= 60)
+      ctxt = `${Math.floor(remaining / 60)}m${pad2(remaining % 60)}s`;
+    else ctxt = `${remaining}s`;
+    const ccol = remaining < 60 ? 31 : 32;
+    s_cache = `${GRAY}cache${RST} ${ESC}[${ccol}m${ctxt}${RST} ${GRAY}(${tag})${RST}`;
   }
 }
 
-// Read the tail (~320KB) of the transcript, find the last assistant row with a
-// timestamp, and compute the prompt-cache TTL remaining. Returns null if none.
-function lastCacheRow(path) {
-  let text;
-  try {
-    const fd = openSync(path, "r");
-    try {
-      const size = fstatSync(fd).size;
-      const want = 327680;
-      const len = Math.min(size, want);
-      const buf = Buffer.alloc(len);
-      readSync(fd, buf, 0, len, size - len);
-      text = buf.toString("utf8");
-    } finally {
-      closeSync(fd);
+// Parse CC's native stdin `prompt_cache` object. Returns:
+//   - undefined: field absent (caller may fall back to transcript_path)
+//   - null: field present but caching not observed / no active expiry (hide segment)
+//   - { remaining, tag }: seconds remaining (<=0 means COLD) and TTL tag
+function cacheFromStdin(pc) {
+  if (!pc || typeof pc !== "object") return undefined;
+  if (pc.caching_observed === false) return null;
+  const tag = typeof pc.ttl === "string" && pc.ttl ? pc.ttl : "5m";
+  if (pc.expires_at != null) {
+    const exp = Number(pc.expires_at);
+    if (Number.isFinite(exp)) {
+      const remaining = pc.warm === false ? 0 : Math.floor(exp - Date.now() / 1000);
+      return { remaining, tag };
     }
+  }
+  if (pc.warm === false) return { remaining: 0, tag };
+  return null;
+}
+
+// Read the tail of the transcript (expanding 320KB -> 1MB -> 4MB if large trailing
+// user/tool rows push the last assistant row out), find the last real main-thread
+// assistant row, and compute the prompt-cache TTL remaining. Returns null if none.
+function lastCacheRow(path) {
+  const tailSizes = [327680, 1048576, 4194304];
+  let fd;
+  try {
+    fd = openSync(path, "r");
   } catch {
     return null;
   }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return null;
+    for (const want of tailSizes) {
+      const len = Math.min(size, want);
+      const buf = Buffer.alloc(len);
+      const n = readSync(fd, buf, 0, len, size - len);
+      let text = buf.toString("utf8", 0, n);
+      if (len < size) {
+        const nl = text.indexOf("\n");
+        if (nl === -1) continue;
+        text = text.slice(nl + 1);
+      }
+      const res = parseCacheFromChunk(text);
+      if (res !== undefined) return res;
+      if (len === size) return null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseCacheFromChunk(text) {
+  const reqTs = new Map();
+  const firstMsgTs = new Map();
+  const lastTtlByModel = new Map();
   let last = null;
+
   for (const line of text.split("\n")) {
     if (!line) continue;
     let row;
     try {
-      row = JSON.parse(line); // partial first line / non-JSON → skip
+      row = JSON.parse(line);
     } catch {
       continue;
     }
-    if (row && row.type === "assistant" && row.timestamp != null) last = row;
+    if (!row || typeof row !== "object") continue;
+
+    if (row.type === "api-request" && row.id && row.timestamp != null) {
+      const rt = Date.parse(row.timestamp);
+      if (!Number.isNaN(rt)) reqTs.set(row.id, rt);
+      continue;
+    }
+
+    if (row.type !== "assistant" || row.timestamp == null) continue;
+    if (row.isSidechain || row.isApiErrorMessage) continue;
+    const msg = row.message;
+    if (!msg || typeof msg !== "object" || msg.model === "<synthetic>") continue;
+
+    const u = msg.usage;
+    if (!u || typeof u !== "object") continue;
+    const cc = u.cache_creation && typeof u.cache_creation === "object" ? u.cache_creation : {};
+    const e1h = Number(cc.ephemeral_1h_input_tokens || 0);
+    const e5m = Number(cc.ephemeral_5m_input_tokens || 0);
+    const cr = Number(u.cache_read_input_tokens || 0);
+    const ccTot = Number(u.cache_creation_input_tokens || 0);
+    const inTok = Number(u.input_tokens || 0);
+    const outTok = Number(u.output_tokens || 0);
+    if (e1h <= 0 && e5m <= 0 && cr <= 0 && ccTot <= 0 && inTok <= 0 && outTok <= 0) continue;
+
+    const ts = Date.parse(row.timestamp);
+    if (Number.isNaN(ts)) continue;
+
+    if (msg.id && !firstMsgTs.has(msg.id)) firstMsgTs.set(msg.id, ts);
+
+    const modelKey = typeof msg.model === "string" ? msg.model : "";
+    const rowTtl =
+      e1h > 0 ? "1h" :
+      e5m > 0 ? "5m" :
+      (row.promptCacheRequested === "1h" || row.promptCacheRequested === "5m") ? row.promptCacheRequested :
+      "";
+    if (rowTtl) lastTtlByModel.set(modelKey, rowTtl);
+
+    last = {
+      ts,
+      msgId: msg.id || "",
+      requestRef: row.requestRef || "",
+      modelKey,
+      hasCache: e1h > 0 || e5m > 0 || cr > 0 || ccTot > 0,
+      rowTtl,
+    };
   }
-  if (!last) return null;
-  const t = Date.parse(last.timestamp);
-  if (Number.isNaN(t)) return null;
-  const ccreate = (last.message && last.message.usage && last.message.usage.cache_creation) || {};
-  const is1h = Number(ccreate.ephemeral_1h_input_tokens || 0) > 0;
-  const ttl = is1h ? 3600 : 300;
-  const remaining = Math.floor(ttl - (Date.now() / 1000 - t / 1000));
-  return { remaining, tag: is1h ? "1h" : "5m" };
+
+  if (!last) return undefined;
+  if (!last.hasCache) return null;
+
+  const tag = last.rowTtl || lastTtlByModel.get(last.modelKey) || "5m";
+  const baseMs =
+    last.requestRef && reqTs.has(last.requestRef)
+      ? reqTs.get(last.requestRef)
+      : last.msgId && firstMsgTs.has(last.msgId)
+        ? firstMsgTs.get(last.msgId)
+        : last.ts;
+  const ttl = tag === "1h" ? 3600 : 300;
+  const remaining = Math.floor(ttl - (Date.now() - baseMs) / 1000);
+  return { remaining, tag };
 }
 
 // ===== apply CCSL_HIDE (atoms; git=dir+branch, time=dur+ver) =====

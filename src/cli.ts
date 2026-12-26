@@ -70,6 +70,7 @@ function resolveNodeRef(): { ref: string; pinned: boolean } {
 
 const NODE_REF = resolveNodeRef();
 const COMMAND = `${NODE_REF.ref} "${SCRIPT_POSIX}"`;
+const REFRESH_INTERVAL_SEC = 5;
 
 const C = {
   green: (s: string) => `\x1b[32m${s}\x1b[0m`,
@@ -149,13 +150,24 @@ function init(): void {
   }
 
   const settings = readSettings();
-  const prev = settings.statusLine as { command?: string } | undefined;
-  if (prev?.command && prev.command !== COMMAND) {
+  const prev = settings.statusLine as Record<string, unknown> | undefined;
+  const prevCmd = typeof prev?.command === "string" ? prev.command : undefined;
+  if (prevCmd && prevCmd !== COMMAND) {
     console.log(
-      C.dim(`  replacing existing statusLine.command: ${prev.command}`),
+      C.dim(`  replacing existing statusLine.command: ${prevCmd}`),
     );
   }
-  settings.statusLine = { type: "command", command: COMMAND };
+  const base = prev && isOurCommand(prevCmd) ? prev : {};
+  const refreshInterval =
+    Number.isInteger(base.refreshInterval) && (base.refreshInterval as number) >= 1
+      ? (base.refreshInterval as number)
+      : REFRESH_INTERVAL_SEC;
+  settings.statusLine = {
+    ...base,
+    type: "command",
+    command: COMMAND,
+    refreshInterval,
+  };
   writeSettings(settings);
   console.log(C.green("✓") + ` settings patched → ${SETTINGS}`);
 

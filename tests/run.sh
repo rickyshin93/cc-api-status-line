@@ -250,8 +250,132 @@ run_env effauto "HOME=$EMPTY_HOME_N USERPROFILE=$EMPTY_HOME_N CCSL_EFFORT=auto C
 assert_exit0 effauto
 assert_has effauto "effort auto"
 
+# 23. cache: live stdin prompt_cache (CC v2.1.251+) warm + wins over transcript
+echo "[case] cache-stdin-warm"
+EXP_WARM=$("$NODE" -e 'process.stdout.write(String(Math.floor(Date.now()/1000) + 1800))')
+EXP_PAST=$("$NODE" -e 'process.stdout.write(String(Math.floor(Date.now()/1000) - 30))')
+run_env cstdin "CCSL_ORDER=cache" \
+  "$(printf '{"transcript_path":"%s","prompt_cache":{"warm":true,"caching_observed":true,"ttl":"1h","expires_at":%s}}' "$TF_COLD_N" "$EXP_WARM")"
+assert_exit0 cstdin
+assert_has   cstdin "cache"
+assert_has   cstdin "(1h)"
+assert_lacks cstdin "COLD"
+assert_lacks cstdin "(5m)"
+
+# 24. cache: stdin prompt_cache expired while idle -> COLD
+echo "[case] cache-stdin-expired"
+run_env cstdexp "CCSL_ORDER=cache" \
+  "$(printf '{"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"5m","expires_at":%s}}' "$EXP_PAST")"
+assert_exit0 cstdexp
+assert_has   cstdexp "COLD"
+assert_has   cstdexp "(5m)"
+
+# 25. cache: stdin prompt_cache warm=false + expires_at=null (e.g. post-/compact) -> COLD, no fallback to warm transcript
+echo "[case] cache-stdin-cold-null-exp"
+run_env cstdcold "CCSL_ORDER=cache" \
+  "$(printf '{"transcript_path":"%s","prompt_cache":{"warm":false,"caching_observed":true,"ttl":"1h","expires_at":null}}' "$TF_1H_N")"
+assert_exit0 cstdcold
+assert_has   cstdcold "COLD"
+assert_has   cstdcold "(1h)"
+
+# 26. cache: stdin prompt_cache caching_observed=false -> segment hidden (no fallback to transcript)
+echo "[case] cache-stdin-unobserved"
+run_env cstdno "CCSL_ORDER=model,cache" \
+  "$(printf '{"model":{"display_name":"Opus"},"transcript_path":"%s","prompt_cache":{"warm":false,"caching_observed":false,"ttl":"5m","expires_at":null}}' "$TF_1H_N")"
+assert_exit0 cstdno
+assert_lacks cstdno "cache"
+
+# 27. cache transcript fallback: pure cache hit (cc=0) inherits 1h TTL from earlier same-model row
+echo "[case] cache-tx-pure-hit-1h"
+TF_HIT=$(mktemp)
+printf '{"type":"assistant","timestamp":"%s","message":{"id":"m1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_1h_input_tokens":500,"ephemeral_5m_input_tokens":0},"cache_read_input_tokens":1000}}}\n{"type":"assistant","timestamp":"%s","message":{"id":"m2","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0},"cache_creation_input_tokens":0,"cache_read_input_tokens":500000}}}\n' "$NOW" "$NOW" > "$TF_HIT"
+TF_HIT_N=$(to_node_path "$TF_HIT")
+run_env ctxhit "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_HIT_N")"
+assert_exit0 ctxhit
+assert_has   ctxhit "(1h)"
+assert_lacks ctxhit "(5m)"
+assert_lacks ctxhit "COLD"
+
+# 28. cache transcript fallback: promptCacheRequested=1h used when cache_creation is 0 (e.g. gateway/DeepSeek)
+echo "[case] cache-tx-prompt-cache-requested"
+TF_PCR=$(mktemp)
+printf '{"type":"assistant","timestamp":"%s","promptCacheRequested":"1h","message":{"id":"d1","model":"deepseek-flash","usage":{"input_tokens":300,"output_tokens":100,"cache_read_input_tokens":120000,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":0}}}}\n' "$NOW" > "$TF_PCR"
+TF_PCR_N=$(to_node_path "$TF_PCR")
+run_env ctxpcr "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_PCR_N")"
+assert_exit0 ctxpcr
+assert_has   ctxpcr "(1h)"
+assert_lacks ctxpcr "(5m)"
+
+# 29. cache transcript fallback: explicit ephemeral_5m beats promptCacheRequested=1h (gateway downgrade)
+echo "[case] cache-tx-e5m-beats-requested"
+TF_DOWN=$(mktemp)
+printf '{"type":"assistant","timestamp":"%s","promptCacheRequested":"1h","message":{"id":"g1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":500}}}}\n' "$NOW" > "$TF_DOWN"
+TF_DOWN_N=$(to_node_path "$TF_DOWN")
+run_env ctxdown "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_DOWN_N")"
+assert_exit0 ctxdown
+assert_has   ctxdown "(5m)"
+assert_lacks ctxdown "(1h)"
+
+# 30. cache transcript fallback: ignores <synthetic>, isApiErrorMessage, and isSidechain rows
+echo "[case] cache-tx-ignores-synthetic-error-sidechain"
+TF_SYNTH=$(mktemp)
+printf '{"type":"assistant","timestamp":"2000-01-01T00:00:00.000Z","message":{"id":"r1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_1h_input_tokens":500}}}}\n{"type":"assistant","timestamp":"%s","message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n{"type":"assistant","timestamp":"%s","isApiErrorMessage":true,"message":{"id":"e1","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":10}}}}\n{"type":"assistant","timestamp":"%s","isSidechain":true,"message":{"id":"sc1","model":"claude-haiku-5-5","usage":{"cache_creation":{"ephemeral_5m_input_tokens":200}}}}\n' "$NOW" "$NOW" "$NOW" > "$TF_SYNTH"
+TF_SYNTH_N=$(to_node_path "$TF_SYNTH")
+run_env ctxsynth "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_SYNTH_N")"
+assert_exit0 ctxsynth
+assert_has   ctxsynth "COLD"
+assert_has   ctxsynth "(1h)"
+assert_lacks ctxsynth "(5m)"
+
+# 31. cache transcript fallback: timestamp prefers api-request start, then first block of message.id
+echo "[case] cache-tx-timestamp-request-and-first-block"
+TS_OLD=$("$NODE" -e 'process.stdout.write(new Date(Date.now() - 310000).toISOString())')
+TS_NEW=$("$NODE" -e 'process.stdout.write(new Date(Date.now() - 10000).toISOString())')
+TF_REQTS=$(mktemp)
+printf '{"type":"api-request","id":"req1","timestamp":"%s"}\n{"type":"assistant","requestRef":"req1","timestamp":"%s","message":{"id":"m1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_5m_input_tokens":500}}}}\n' "$TS_OLD" "$TS_NEW" > "$TF_REQTS"
+TF_REQTS_N=$(to_node_path "$TF_REQTS")
+run_env ctxreq "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_REQTS_N")"
+assert_exit0 ctxreq
+assert_has   ctxreq "COLD"
+assert_has   ctxreq "(5m)"
+
+TF_MULTI=$(mktemp)
+printf '{"type":"assistant","timestamp":"%s","message":{"id":"mb1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_5m_input_tokens":500}}}}\n{"type":"assistant","timestamp":"%s","message":{"id":"mb1","model":"claude-opus-5-5","usage":{"cache_creation":{"ephemeral_5m_input_tokens":500}}}}\n' "$TS_OLD" "$TS_NEW" > "$TF_MULTI"
+TF_MULTI_N=$(to_node_path "$TF_MULTI")
+run_env ctxmulti "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_MULTI_N")"
+assert_exit0 ctxmulti
+assert_has   ctxmulti "COLD"
+assert_has   ctxmulti "(5m)"
+
+# 32. cache transcript fallback: large trailing user row (>320KB) expands tail read and still finds assistant row
+echo "[case] cache-tx-large-tail"
+TF_BIG=$(mktemp)
+TF_BIG_N=$(to_node_path "$TF_BIG")
+"$NODE" -e '
+const fs = require("fs");
+const now = new Date().toISOString();
+const asst = JSON.stringify({ type: "assistant", timestamp: now, message: { id: "big1", model: "claude-opus-5-5", usage: { cache_creation: { ephemeral_1h_input_tokens: 500 } } } });
+const huge = JSON.stringify({ type: "user", timestamp: now, data: "x".repeat(450000) });
+fs.writeFileSync(process.argv[1], asst + "\n" + huge + "\n");
+' "$TF_BIG_N"
+run_env ctxbig "CCSL_ORDER=cache" "$(printf '{"transcript_path":"%s"}' "$TF_BIG_N")"
+assert_exit0 ctxbig
+assert_has   ctxbig "cache"
+assert_has   ctxbig "(1h)"
+assert_lacks ctxbig "COLD"
+
+# 33. cache transcript fallback: latest real API row with zero cache tokens hides cache segment
+echo "[case] cache-tx-zero-cache-real"
+TF_NOCACHE=$(mktemp)
+printf '{"type":"assistant","timestamp":"%s","message":{"id":"nc1","model":"deepseek-flash","usage":{"input_tokens":30000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n' "$NOW" > "$TF_NOCACHE"
+TF_NOCACHE_N=$(to_node_path "$TF_NOCACHE")
+run_env ctxnc "CCSL_ORDER=model,cache" "$(printf '{"model":{"display_name":"Opus"},"transcript_path":"%s"}' "$TF_NOCACHE_N")"
+assert_exit0 ctxnc
+assert_lacks ctxnc "cache"
+
 # ---- cleanup ----
-rm -rf "$GITDIR" "$CLEANDIR" "$TF_1H" "$TF_COLD" "$FAKE_HOME" "$PROJDIR" "$EMPTY_HOME"
+rm -rf "$GITDIR" "$CLEANDIR" "$TF_1H" "$TF_COLD" "$FAKE_HOME" "$PROJDIR" "$EMPTY_HOME" \
+  "$TF_HIT" "$TF_PCR" "$TF_DOWN" "$TF_SYNTH" "$TF_REQTS" "$TF_MULTI" "$TF_BIG" "$TF_NOCACHE"
 
 echo
 printf 'pass=%d fail=%d\n' "$pass" "$fail"
